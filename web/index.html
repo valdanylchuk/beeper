@@ -86,20 +86,68 @@
   }
   #start .hint { color: #5c666c; font-size: 0.85em; }
   .xterm { cursor: default; }
+
+  /* --- touch devices only (body.touch is set by the script below) --- */
+  #pad, #bar, #rotate { display: none; }
+  body.touch { flex-direction: column; overflow: hidden; overscroll-behavior: none; }
+  body.touch #term { padding: 0; }
+  /* transparent layer over the terminal: takes the fingers, and keeps taps
+     from focusing xterm's textarea (which would open the keyboard) */
+  body.touch #pad { display: block; position: absolute; inset: 0; z-index: 5; }
+  body.touch #pad, body.touch #bar {
+    touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
+  body.touch #bar {
+    display: flex; gap: 6px; align-items: center;
+    width: 100%; max-width: 760px; box-sizing: border-box; padding: 8px;
+  }
+  #bar button {
+    flex: 1 1 44px; min-width: 44px; height: 48px; padding: 0;
+    font: bold 17px ui-monospace, Menlo, monospace;
+    color: #e6c15c; background: #101314;
+    border: 1px solid #5c5230; border-radius: 4px;
+  }
+  #bar button:active, #bar button.on { background: #e6c15c; color: #101314; }
+  #preset {
+    flex: 6 1 90px; min-width: 0; text-align: center;
+    font-size: 12px; line-height: 1.5; color: #8a949a;
+  }
+  #preset b {
+    display: block; color: #ddd;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  body.flat #rotate {
+    display: flex; flex-direction: column; gap: 0.6em;
+    align-items: center; justify-content: center;
+    position: fixed; inset: 0; z-index: 30;
+    background: #101314; color: #4fd6e0;
+  }
+  #rotate small { color: #8a949a; }
 </style>
 </head>
 <body>
 <div id="wrap">
   <div id="term"></div>
+  <div id="pad"></div>
   <div id="start">
     <div class="panel">
       <h1>beeper</h1>
       <p>a toy subtractive synth</p>
       <p class="go">click to start audio</p>
-      <p class="hint">keyboard required &mdash; arrows adjust, 1&ndash;9 presets</p>
+      <p class="hint" id="hint">keyboard required &mdash; arrows adjust, 1&ndash;9 presets</p>
     </div>
   </div>
 </div>
+<div id="bar">
+  <button data-key="," aria-label="previous preset">&lt;</button>
+  <div id="preset"></div>
+  <button data-key="." aria-label="next preset">&gt;</button>
+  <button data-key="left" data-repeat aria-label="decrease">&minus;</button>
+  <button data-key="right" data-repeat aria-label="increase">+</button>
+  <button data-key="m" id="mute">mute</button>
+</div>
+<div id="rotate">rotate your phone<small>or tap to continue anyway</small></div>
 
 <script src="vendor/xterm.min.js"></script>
 <script>
@@ -115,6 +163,9 @@
   term.open(document.getElementById('term'));
   window.__term = term;   // debug/smoke-test handle
 
+  // Touch-first device (phone, tablet)? Desktops keep the plain keyboard UI.
+  const TOUCH = matchMedia('(pointer: coarse)').matches;
+
   // Emscripten runtime config: the C side calls Module.termWrite for
   // output and reads termCols/termRows at tui_init.
   var Module = {
@@ -122,6 +173,7 @@
     termRows: ROWS,
     termWrite: (bytes) => term.write(bytes),
     onRuntimeInitialized: () => {
+      if (TOUCH) { startTouch(); return; }
       term.onData((data) => {
         const bytes = new TextEncoder().encode(data);
         for (const b of bytes) Module._tui_web_push_byte(b);
@@ -130,17 +182,359 @@
     },
   };
 
-  // Browsers only allow audio after a user gesture: load the wasm on the
-  // first click, so SDL opens its AudioContext inside the gesture handler.
+  // Browsers only allow audio after a user gesture. The wasm loads too late
+  // to count as one on iOS, so create the AudioContext right in the click
+  // handler; SDL picks up Module.SDL2.audioContext instead of making its own.
+  function unlockAudio() {
+    // iOS: play even with the ring/silent switch on silent
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    ctx.resume();
+    Module.SDL2 = { audioContext: ctx };
+    // iOS also stops audio on calls and app switches: the next tap resumes it
+    document.addEventListener('pointerup', () => {
+      if (ctx.state === 'suspended' || ctx.state === 'interrupted') ctx.resume();
+    });
+  }
+
   const startEl = document.getElementById('start');
   startEl.addEventListener('click', () => {
     startEl.remove();
+    unlockAudio();
     const s = document.createElement('script');
     s.src = 'beeper.js';
     document.body.appendChild(s);
   }, { once: true });
 
-  document.body.addEventListener('click', () => term.focus());
+  if (!TOUCH) document.body.addEventListener('click', () => term.focus());
+
+  /* ---- touch layer ----
+   * Turns fingers into the key bytes the C app already understands; the C
+   * side knows nothing about it. tick() drains all pending input before it
+   * redraws, so "focus the control, Home, N coarse, M fine steps" sent in
+   * one go is an absolute set: the values in between are never heard or
+   * drawn. Rows and slider tracks are found by scanning the rendered text;
+   * only the labels, order and ranges below repeat k_ctl[] in beeper.c. */
+
+  const LEFT_COLS = 52;   // controls column; the rest is visualization
+  const CTL = [
+    { n: 'Wave', kind: 'select', count: 3 },
+    { n: 'Detune',  min: 0, max: 255 },
+    { n: 'Sub',     min: 0, max: 255 },
+    { n: 'Octave', kind: 'stepper' },
+    { n: 'Cutoff',  min: 0, max: 255 },
+    { n: 'Reson',   min: 0, max: 255 },
+    { n: 'Env>Cut', min: 0, max: 255 },
+    { n: 'Attack',  min: 1, max: 2000, proportional: true },
+    { n: 'Decay',   min: 40, max: 3000, proportional: true },
+    { n: 'Sustain', kind: 'toggle' },
+    { n: 'Glide',   min: 0, max: 300 },
+    { n: 'Drive',   min: 0, max: 255 },
+    { n: 'Chorus',  min: 0, max: 255 },
+    { n: 'Volume',  min: 0, max: 100 },
+    { n: 'Pattern', kind: 'stepper' },
+    { n: 'Solo',    kind: 'toggle' },
+  ];
+  const KEY = {
+    up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
+    home: '\x1b[H', end: '\x1b[F', pgup: '\x1b[5~', pgdn: '\x1b[6~',
+    tab: '\t', backtab: '\x1b[Z', enter: '\r',
+  };
+  const FOCUS_MOVE = { [KEY.up]: -1, [KEY.backtab]: -1, [KEY.down]: 1, [KEY.tab]: 1 };
+  const MAX_BURST = 250;  // bytes per tick; the C input ring holds 255
+  const MAX_MOVE = CTL.length / 2 * KEY.up.length;   // longest focus move
+
+  const screenLine = (y) => term.buffer.active.getLine(y);
+  const leftText = (y) => screenLine(y).translateToString(false, 0, LEFT_COLS);
+  const screenRect = () =>
+    term.element.querySelector('.xterm-screen').getBoundingClientRect();
+
+  // Find each control's row, and the track columns of the sliders.
+  function scanLayout() {
+    for (const c of CTL) {
+      for (let y = 1; y < ROWS - 1; y++) {
+        const t = leftText(y);
+        const at = c.kind === 'toggle' ? t.indexOf('] ' + c.n + ' ') === 3
+                                       : t.startsWith(c.n + ' ', 1);
+        if (!at) continue;
+        const track = !c.kind && /\[([#-]+)\]/.exec(t);
+        if (!c.kind && !track) continue;
+        c.y = y;
+        if (track) { c.x0 = track.index + 1; c.w = track[1].length; }
+        break;
+      }
+    }
+    return CTL.every((c) => c.y);
+  }
+
+  // Mirrors step_value() / tui_value_step() on the C side.
+  function stepValue(c, v, dir, coarse) {
+    let step = coarse ? Math.max(1, Math.floor((c.max - c.min) / 10)) : 1;
+    if (c.proportional)
+      step = coarse ? Math.max(10, v >> 2) : Math.max(1, v >> 4);
+    return Math.min(c.max, Math.max(c.min, v + dir * step));
+  }
+
+  // Shortest key sequence that sets slider c closest to target.
+  function keysForValue(c, target) {
+    let best = null, v = c.min, keys = KEY.home;
+    for (;;) {
+      let fv = v, fkeys = keys;
+      const dir = Math.sign(target - v);
+      while (dir) {
+        const next = stepValue(c, fv, dir, false);
+        if (Math.abs(next - target) >= Math.abs(fv - target)) break;
+        fv = next;
+        fkeys += dir > 0 ? KEY.right : KEY.left;
+      }
+      const err = Math.abs(fv - target);
+      if (!best || err < best.err ||
+          (err === best.err && fkeys.length < best.keys.length))
+        best = { keys: fkeys, value: fv, err };
+      if (v >= target || v === c.max) return best;
+      v = stepValue(c, v, 1, true);
+      keys += KEY.pgup;
+    }
+  }
+
+  // Focused control: ours if we just moved it (the screen lags by a frame
+  // or two), otherwise the row whose label is drawn on yellow.
+  let lastFocus = -1, lastFocusAt = -Infinity;
+  function currentFocus() {
+    if (performance.now() - lastFocusAt < 250) return lastFocus;
+    return CTL.findIndex((c) => {
+      const cell = screenLine(c.y).getCell(1);
+      return cell.isBgPalette() && cell.getBgColor() === 3;
+    });
+  }
+  function setFocus(i) {
+    lastFocus = i;
+    lastFocusAt = performance.now();
+  }
+  function keysForFocus(i) {
+    const n = CTL.length, from = currentFocus();
+    if (from < 0) return null;
+    setFocus(i);
+    const d = (i - from + n) % n;
+    return d <= n / 2 ? KEY.down.repeat(d) : KEY.up.repeat(n - d);
+  }
+
+  // Input waits here until the next tick. Slider targets coalesce, so a fast
+  // drag never queues up; two fingers on two sliders just alternate bursts.
+  const queue = [];              // { ctl (optional index), keys }
+  const targets = new Map();     // slider index -> wanted value
+  function enqueue(item) {
+    // keep the order: sliders set before this key go out before it
+    for (const [i, value] of targets)
+      queue.push({ ctl: i, keys: keysForValue(CTL[i], value).keys });
+    targets.clear();
+    queue.push(item);
+  }
+  function sendKeys(keys) {
+    for (const b of new TextEncoder().encode(keys)) Module._tui_web_push_byte(b);
+  }
+  function flushInput() {
+    let used = 0;
+    while (queue.length) {
+      const { ctl, keys } = queue[0];
+      if (used + keys.length + MAX_MOVE > MAX_BURST) return;   // next tick
+      queue.shift();
+      let burst = keys;
+      if (ctl !== undefined) {
+        const move = keysForFocus(ctl);
+        if (move === null) continue;
+        burst = move + keys;
+      } else if (FOCUS_MOVE[keys]) {
+        const from = currentFocus();
+        if (from >= 0)
+          setFocus((from + FOCUS_MOVE[keys] + CTL.length) % CTL.length);
+      }
+      sendKeys(burst);
+      used += burst.length;
+    }
+    for (const [i, value] of targets) {
+      const keys = keysForValue(CTL[i], value).keys;
+      if (used + keys.length + MAX_MOVE > MAX_BURST) return;
+      const move = keysForFocus(i);
+      targets.delete(i);
+      if (move === null) continue;
+      sendKeys(move + keys);
+      used += move.length + keys.length;
+    }
+  }
+
+  function attachPad(pad) {
+    const fingers = new Map();   // pointerId -> { i, live }
+    const cellAt = (e) => {
+      const r = screenRect();
+      return { x: (e.clientX - r.left) / r.width * COLS,
+               y: (e.clientY - r.top) / r.height * ROWS };
+    };
+    const onTrack = (c, x) => x >= c.x0 - 1 && x <= c.x0 + c.w + 1.5;
+    const drag = (f, x) => {
+      const c = CTL[f.i];
+      // grabbed by the label or readout: only follow once on the track, or
+      // a shaky tap there would jump to min/max
+      f.live = f.live || onTrack(c, x);
+      if (!f.live) return;
+      const pos = Math.min(1, Math.max(0, (x - c.x0) / c.w));
+      targets.set(f.i, Math.round(c.min + pos * (c.max - c.min)));
+    };
+
+    pad.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (!scanLayout()) return;
+      const { x, y } = cellAt(e);
+      if (x > LEFT_COLS) return;
+      let i = -1, nearest = 1.3;   // rows; forgiving on box borders
+      CTL.forEach((c, k) => {
+        const d = Math.abs(c.y + 0.5 - y);
+        if (d < nearest) { nearest = d; i = k; }
+      });
+      if (i < 0) return;
+
+      const c = CTL[i];
+      let keys = '';               // default: just focus it
+      if (c.kind === 'toggle') {
+        if (x < 18) keys = ' ';
+      } else if (c.kind === 'select') {
+        const seg = Math.floor((x - 10) / 5);   // " Saw " cells from col 10
+        if (seg >= 0 && seg < c.count) keys = KEY.home + KEY.right.repeat(seg);
+      } else if (c.kind === 'stepper') {
+        // The '>' moves with the length of the value, so split near the '<':
+        // tapping "next" repeatedly in one spot then keeps working.
+        const t = leftText(c.y), lt = t.indexOf('<'), gt = t.indexOf('>', lt);
+        const split = Math.min((lt + gt + 1) / 2, lt + 4);
+        if (x >= lt - 2 && x <= lt + 22) keys = x < split ? KEY.left : KEY.right;
+      } else {
+        const f = { i, live: false };
+        fingers.set(e.pointerId, f);
+        try { pad.setPointerCapture(e.pointerId); } catch (_) {}
+        drag(f, x);
+      }
+      if (!targets.has(i)) enqueue({ ctl: i, keys });
+    });
+    pad.addEventListener('pointermove', (e) => {
+      const f = fingers.get(e.pointerId);
+      if (f) drag(f, cellAt(e).x);
+    });
+    for (const type of ['pointerup', 'pointercancel'])
+      pad.addEventListener(type, (e) => fingers.delete(e.pointerId));
+  }
+
+  function attachBar(bar) {
+    for (const b of bar.querySelectorAll('button')) {
+      const keys = KEY[b.dataset.key] || b.dataset.key;
+      let timer = 0;
+      const repeat = () => {
+        enqueue({ keys });
+        timer = setTimeout(repeat, 50);
+      };
+      const stop = () => clearTimeout(timer);
+      b.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        stop();
+        enqueue({ keys });
+        if ('repeat' in b.dataset) timer = setTimeout(repeat, 400);
+      });
+      for (const type of ['pointerup', 'pointercancel', 'pointerleave'])
+        b.addEventListener(type, stop);
+    }
+  }
+
+  // Hardware keyboard on a tablet: xterm never has focus there, so
+  // translate the keys here.
+  function attachKeyboard() {
+    const names = {
+      ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+      Home: 'home', End: 'end', PageUp: 'pgup', PageDown: 'pgdn',
+      Enter: 'enter', Tab: 'tab',
+    };
+    addEventListener('keydown', (e) => {
+      if (e.metaKey || e.altKey) return;
+      let keys = KEY[names[e.key]];
+      if (e.key === 'Tab' && e.shiftKey) keys = KEY.backtab;
+      else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+               (e.shiftKey || e.ctrlKey))
+        keys = `\x1b[1;${e.shiftKey ? 2 : 5}${keys.slice(-1)}`;
+      else if (!keys && !e.ctrlKey && /^[ -~]$/.test(e.key)) keys = e.key;
+      if (!keys) return;
+      e.preventDefault();
+      enqueue({ keys });
+    });
+  }
+
+  // The preset name and the mute flag are drawn in the right half, which is
+  // cut off on phones: repeat them in the button bar.
+  function updateBar() {
+    const m = /PRESET (\d+\/\d+) \[ (.*?) \](\*?)/
+      .exec(screenLine(0).translateToString());
+    const presetEl = document.getElementById('preset');
+    const text = m ? m[1] + '\n' + m[2] + m[3] : '';
+    if (presetEl.dataset.text !== text) {
+      presetEl.dataset.text = text;
+      const name = document.createElement('b');
+      name.textContent = m ? m[2] + m[3] : '';
+      presetEl.replaceChildren(m ? m[1] : '', name);
+    }
+    let muted = false;
+    for (let y = 1; y < ROWS - 1 && !muted; y++)
+      muted = screenLine(y).translateToString(false, LEFT_COLS).includes('[MUTED]');
+    document.getElementById('mute').classList.toggle('on', muted);
+  }
+
+  // Scale the terminal to the window. The key-hints row is left out, and a
+  // narrow window (phone in portrait) shows only the controls column.
+  function fitScreen() {
+    const W = innerWidth, H = innerHeight;
+    document.body.classList.toggle('flat', W > H && H < 500);
+    const narrow = W < 700 && W < H;
+    const cols = narrow ? LEFT_COLS : COLS, rows = narrow ? 28 : ROWS - 1;
+    const availW = W - 2;        // #wrap border
+    const availH = H - document.getElementById('bar').offsetHeight - 2;
+    const width = () => screenRect().width * cols / COLS;
+    const height = () => screenRect().height * rows / ROWS;
+
+    const o = term.options;
+    o.lineHeight = 1;
+    o.fontSize = 20;
+    const size = Math.min(20 * availW / width(), 20 * availH / height());
+    o.fontSize = Math.max(5, Math.floor(size * 4) / 4);
+    // spare height goes into taller rows, which are easier to hit; xterm
+    // rounds cell sizes, so back off until it really fits
+    o.lineHeight = Math.max(1, Math.min(1.6, availH / height()));
+    while (height() > availH && o.lineHeight > 1)
+      o.lineHeight = Math.max(1, o.lineHeight - 0.05);
+    while ((height() > availH || width() > availW) && o.fontSize > 5)
+      o.fontSize -= 0.25;
+
+    const wrap = document.getElementById('wrap');
+    wrap.style.width = width() + 'px';
+    wrap.style.height = height() + 'px';
+  }
+
+  function startTouch() {
+    attachPad(document.getElementById('pad'));
+    attachBar(document.getElementById('bar'));
+    attachKeyboard();
+    term.onWriteParsed(updateBar);
+  }
+
+  if (TOUCH) {
+    document.body.classList.add('touch');
+    // in case anything focuses xterm after all: still no on-screen keyboard
+    term.textarea.inputMode = 'none';
+    Module.preMainLoop = flushInput;   // runs right before each C tick
+    document.querySelector('#start .go').textContent = 'tap to start audio';
+    document.getElementById('hint').textContent =
+      'drag the sliders, tap the switches';
+    document.getElementById('rotate').addEventListener('click', (e) =>
+      e.currentTarget.remove());
+    addEventListener('resize', fitScreen);
+    fitScreen();
+  }
 </script>
 </body>
 </html>
